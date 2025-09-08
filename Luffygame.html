@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Luffy Avoids Akainu - Minimal Game</title>
+<style>
+  :root{--hud-height:48px}
+  html,body{height:100%;margin:0;background:#0b1220;color:#fff;font-family:Inter,system-ui,Arial}
+  .container{display:flex;align-items:center;justify-content:center;height:100%;padding:16px;box-sizing:border-box}
+  .stage{position:relative;width:100%;max-width:900px;aspect-ratio:16/9;background:linear-gradient(#09202d,#051126);border-radius:12px;overflow:hidden;box-shadow:0 10px 30px rgba(0,0,0,0.6)}
+  canvas{display:block;width:100%;height:100%}
+  /* HUD */
+  .hud{position:absolute;left:50%;transform:translateX(-50%);top:12px;height:var(--hud-height);display:flex;align-items:center;gap:12px;padding:6px 12px;border-radius:8px;background:rgba(0,0,0,0.35);backdrop-filter:blur(4px);font-weight:600}
+  .overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}
+  .menu{pointer-events:auto;background:rgba(0,0,0,0.5);border-radius:10px;padding:18px;min-width:260px;text-align:center}
+  button{cursor:pointer;padding:10px 16px;border-radius:8px;border:0;background:#ff7a7a;color:#111;font-weight:700;margin:6px}
+  .small{font-size:13px;color:#ddd}
+  .footer-note{position:absolute;right:8px;bottom:8px;font-size:12px;color:#9fb}
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="stage" id="stage">
+    <canvas id="gameCanvas"></canvas>
+    <div class="hud" id="hud">Score: <span id="score">0</span> | Time: <span id="time">00:00</span> | Level: <span id="level">1</span></div>
+    <div class="overlay" id="overlay">
+      <div class="menu" id="menu">
+        <h2>Luffy Avoids Akainu</h2>
+        <p class="small">플레이어: luffy (좌우 이동만 가능). 적: akainu. 충돌 시 게임 오버.</p>
+        <div style="margin-top:10px">
+          <button id="startBtn">Start</button>
+          <button id="howBtn">How</button>
+        </div>
+      </div>
+    </div>
+    <div class="footer-note"></div>
+  </div>
+</div>
+<script>
+// Minimal single-file implementation (no external libs)
+(() => {
+  const canvas = document.getElementById('gameCanvas');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+
+  const hudScore = document.getElementById('score');
+  const hudTime = document.getElementById('time');
+  const hudLevel = document.getElementById('level');
+
+  const overlay = document.getElementById('overlay');
+  const menu = document.getElementById('menu');
+
+  const startBtn = document.getElementById('startBtn');
+  const howBtn = document.getElementById('howBtn');
+
+  if (startBtn) startBtn.addEventListener("click", () => { /* ... */ });
+
+  // Type definitions removed for browser compatibility.
+  // Original: type GameConfig = { ... };
+  const CONFIG = {
+    scorePerSecond: 10,
+    levelThresholds: [0, 100, 250, 500], // thresholds for levels 1..4
+    enemiesPerLevel: [1, 2, 3, 4],
+    baseEnemySpeed: 120, // px/sec at level1
+    speedMultiplier: [1, 1.15, 2, 2.5],
+    playerWidth: 64,
+    playerHeight: 64,
+    enemySize: 56,
+  };
+
+  // State
+  let state = 'menu'; // menu | playing | gameover
+  let lastTs = 0;
+  let elapsed = 0; // seconds
+  let score = 0;
+  let level = 1;
+
+  // Canvas sizing (responsive + DPR)
+  function resizeCanvas(){
+    const rect = canvas.getBoundingClientRect();
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    canvas.width = Math.round(rect.width * dpr);
+    canvas.height = Math.round(rect.height * dpr);
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+  }
+  window.addEventListener('resize', resizeCanvas);
+
+  // Asset loader with fallback
+  const assets = {player:null, enemy:null};
+  function loadImage(name, src){
+    return new Promise((res) => {
+      const img = new Image();
+      img.onload = () => res(img);
+      img.onerror = () => res(null);
+      img.src = src;
+    });
+  }
+  (async function preload(){
+    // Try to load local images
+    assets.player = await loadImage('player','luffy.png');
+    assets.enemy = await loadImage('enemy','akainu.png');
+  })();
+
+  // Player
+  const Player = {
+    x: 0,
+    y: 0,
+    w: CONFIG.playerWidth,
+    h: CONFIG.playerHeight,
+    radius(){ return Math.max(this.w,this.h)/2 * 0.8; },
+    draw(){
+      const cx = this.x - this.w/2;
+      const cy = this.y - this.h/2;
+      if(assets.player){ ctx.drawImage(assets.player, cx, cy, this.w, this.h); }
+      else{
+        // fallback: circular pirate
+        ctx.save();
+        ctx.translate(this.x, this.y);
+        ctx.beginPath(); ctx.arc(0,0,this.radius(),0,Math.PI*2); ctx.fillStyle='#ffd6a5'; ctx.fill();
+        ctx.fillStyle='#6b2dff'; ctx.fillRect(-this.w*0.22, -this.h*0.12, this.w*0.44, this.h*0.18);
+        ctx.restore();
+      }
+    }
+  };
+
+  // Enemy pool
+  const MAX_ENEMIES = 8;
+  const enemies = [];
+  for(let i=0;i<MAX_ENEMIES;i++) enemies.push({x:0,y:-999,vy:0,size:CONFIG.enemySize,active:false});
+
+  function spawnEnemy(e){
+    e.active = true;
+    e.size = CONFIG.enemySize * (0.9 + Math.random()*0.3);
+    e.x = Math.random() * (canvas.clientWidth - e.size) + e.size/2;
+    e.y = - (20 + Math.random()*200);
+    e.vy = CONFIG.baseEnemySpeed * CONFIG.speedMultiplier[level-1] * (1.0 + Math.random()*0.6);
+  }
+
+  function ensureEnemies(){
+    const wanted = CONFIG.enemiesPerLevel[level-1] || 1;
+    let activeCount = enemies.filter(e=>e.active).length;
+    for(const e of enemies){
+      if(activeCount >= wanted) break;
+      if(!e.active){ spawnEnemy(e); activeCount++; }
+    }
+  }
+
+  // Collision
+  function checkCollision(){
+    const pr = Player.radius();
+    for(const e of enemies){
+      if(!e.active) continue;
+      const er = e.size/2 * 0.9;
+      const dx = Player.x - e.x;
+      const dy = Player.y - e.y;
+      const distSq = dx*dx + dy*dy;
+      if(distSq < (pr+er)*(pr+er)) return true;
+    }
+    return false;
+  }
+
+  // Input system (pointer events)
+  let pointerDown = false; // This variable is declared but not used. Can be removed if not needed.
+  function toCanvasX(clientX){
+    const rect = canvas.getBoundingClientRect();
+    const x = (clientX - rect.left) * (canvas.width / rect.width) / (window.devicePixelRatio || 1);
+    // but since we scaled ctx by dpr, input should map to CSS pixels; simpler: use client coords relative to rect
+    return clientX - rect.left;
+  }
+  function onPointerMove(e){
+    if(state !== 'playing') return;
+    // Only horizontal control: set player.x to pointer x, clamped
+    const rect = canvas.getBoundingClientRect();
+    const px = e.clientX - rect.left;
+    Player.x = clamp(px, Player.w/2, rect.width - Player.w/2);
+  }
+  function clamp(v, a, b){ return Math.max(a, Math.min(b, v)); }
+
+  // Pointer registration
+  canvas.addEventListener('pointermove', onPointerMove);
+  canvas.addEventListener('pointerdown', (e)=>{ canvas.setPointerCapture(e.pointerId); onPointerMove(e); });
+  canvas.addEventListener('pointerup', (e)=>{ try{ canvas.releasePointerCapture(e.pointerId);}catch(_){} });
+
+  // Resize initial
+  function initLayout(){
+    resizeCanvas();
+    // Player initial position: horizontally center, vertically at 80% height
+    const rect = canvas.getBoundingClientRect();
+    Player.w = CONFIG.playerWidth;
+    Player.h = CONFIG.playerHeight;
+    Player.x = rect.width/2;
+    Player.y = rect.height * 0.78;
+  }
+  window.addEventListener('load', initLayout);
+
+  // Formatting time
+  function formatTime(s){
+    const mm = Math.floor(s/60).toString().padStart(2,'0');
+    const ss = Math.floor(s%60).toString().padStart(2,'0');
+    return `${mm}:${ss}`;
+  }
+
+  // Level calc
+  function calcLevelFromScore(sc){
+    const t = CONFIG.levelThresholds;
+    if(sc >= t[3]) return 4;
+    if(sc >= t[2]) return 3;
+    if(sc >= t[1]) return 2;
+    return 1;
+  }
+
+  // Game loop
+  function gameStart(){
+    // reset state
+    elapsed = 0; score = 0; level = 1;
+    enemies.forEach(e=>e.active=false);
+    initLayout();
+    state = 'playing';
+    if (overlay) overlay.style.display = 'none'; // Added check for overlay
+    lastTs = performance.now();
+    requestAnimationFrame(tick);
+  }
+
+  function gameOver(){
+    state = 'gameover';
+    // Show overlay with results
+    if (overlay && menu) { // Added checks for overlay and menu
+        overlay.style.display = 'flex';
+        menu.innerHTML = `<h3>Game Over</h3>
+          <p>Final Score: ${Math.floor(score)}</p>
+          <p>Time: ${formatTime(elapsed)}</p>
+          <p>Current Level: ${level}</p>
+          <p>${nextLevelMessage()}</p>
+          <div style="margin-top:10px"><button id=restart>Restart</button></div>
+          <p class="small"> </p>`;
+        document.getElementById('restart').addEventListener('click', ()=>{ gameStart(); });
+    }
+  }
+
+  function nextLevelMessage(){
+    if(level >=4) return '최고 레벨에 도달했습니다!';
+    const threshold = CONFIG.levelThresholds[level];
+    const need = Math.max(0, Math.ceil(threshold - score));
+    return `다음 레벨(Lv${level+1})까지 ${need}점 필요합니다.`;
+  }
+
+  function tick(ts){
+    if(state !== 'playing') return;
+    const dt = Math.min(0.05, (ts - lastTs)/1000); // cap delta
+    lastTs = ts;
+    update(dt);
+    render();
+    requestAnimationFrame(tick);
+  }
+
+  function update(dt){
+    // time and scoring
+    elapsed += dt;
+    score += CONFIG.scorePerSecond * dt;
+    // level
+    const newLevel = calcLevelFromScore(score);
+    if(newLevel !== level){ level = newLevel; /* could show visual */ }
+    // spawn enemies per level
+    ensureEnemies();
+    // move enemies
+    const rect = canvas.getBoundingClientRect();
+    for(const e of enemies){
+      if(!e.active) continue;
+      e.y += e.vy * dt;
+      // simple X jitter to make movement slightly interesting
+      e.x += Math.sin(e.y*0.01) * 10 * dt;
+      if(e.y - e.size/2 > rect.height){
+        // respawn
+        spawnEnemy(e);
+      }
+    }
+    // collision
+    if(checkCollision()){
+      gameOver();
+    }
+    // update HUD
+    if (hudScore) hudScore.textContent = Math.floor(score).toString(); // Added check and toString
+    if (hudTime) hudTime.textContent = formatTime(elapsed); // Added check
+    if (hudLevel) hudLevel.textContent = level.toString(); // Added check and toString
+  }
+
+  function render(){
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    // clear
+    ctx.clearRect(0,0,w,h);
+    // background grid
+    drawBackground(w,h);
+    // draw enemies
+    for(const e of enemies){ if(e.active) drawEnemy(e); }
+    // draw player
+    Player.draw();
+  }
+
+  function drawBackground(w,h){
+    // subtle gradient and horizon
+    const g = ctx.createLinearGradient(0,0,0,h);
+    g.addColorStop(0,'#08202b'); g.addColorStop(1,'#031026');
+    ctx.fillStyle = g; ctx.fillRect(0,0,w,h);
+  }
+
+  function drawEnemy(e){
+    if(assets.enemy){ ctx.drawImage(assets.enemy, e.x - e.size/2, e.y - e.size/2, e.size, e.size); }
+    else{
+      ctx.save(); ctx.translate(e.x,e.y);
+      ctx.beginPath(); ctx.arc(0,0,e.size/2*0.9,0,Math.PI*2); ctx.fillStyle='#89cff0'; ctx.fill();
+      ctx.fillStyle='#001f3f'; ctx.fillRect(-e.size*0.15, -e.size*0.12, e.size*0.3, e.size*0.24);
+      ctx.restore();
+    }
+  }
+
+  // Buttons
+  if (startBtn) startBtn.addEventListener('click', ()=>{ gameStart(); });
+  if (howBtn) howBtn.addEventListener('click', ()=>{
+    alert('좌우로 움직여 akainu를 피하세요. 마우스/터치로 이동합니다. 점수는 생존 시간으로 누적됩니다.');
+  });
+
+  // Initialize layout and show menu
+  function showMenu(){
+    if (overlay && menu) { // Added checks for overlay and menu
+        overlay.style.display='flex';
+        menu.innerHTML = `
+          <h2>Luffy Avoids Akainu</h2>
+          <p class="small">플레이어: luffy (좌우 이동만). 적: akainu. 충돌 시 종료.</p>
+          <div style="margin-top:10px">
+            <button id="start2">Start</button>
+            <button id="how2">How</button>
+          </div>`;
+        document.getElementById('start2').addEventListener('click', ()=>gameStart());
+        document.getElementById('how2').addEventListener('click', ()=>alert('마우스 또는 터치로 좌우 이동하세요.'));
+    }
+  }
+
+  // Initial
+  initLayout(); resizeCanvas(); showMenu();
+})();
+</script>
+</body>
+</html>
